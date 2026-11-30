@@ -190,6 +190,12 @@ pub const CONSTRAINTS: &[ConstraintKind] = &[
         "(x y z)",
     ),
     kind(
+        "all_different_except",
+        &["(var ...)", "(value ...)"],
+        "no two of the variables are equal, unless they take one of the values",
+        "(x y z) (0)",
+    ),
+    kind(
         "array_min",
         &["(var ...)", "result"],
         "result is the least of the variables",
@@ -420,12 +426,16 @@ impl Reader {
     }
 
     /// A cumulative length, height or capacity: a constant, not negative.
-    fn amount(&mut self, e: &SExpr, what: &str) -> Result<i64, ScpError> {
-        let v = self.var(e)?;
-        let Some(value) = self.model.constant_value(v) else {
+    /// Read directly, so it doesn't become a variable of the model.
+    fn amount(&self, e: &SExpr, what: &str) -> Result<i64, ScpError> {
+        let a = atom(e, "a variable")?;
+        if self.vars.contains_key(a) {
             let message =
                 "cumulative with variable lengths, heights or capacity isn't supported yet";
             return Err(error(ErrorKind::Unsupported, e, message));
+        }
+        let Some(value) = parse_integer(a) else {
+            return malformed(e, format!("unknown variable '{a}'"));
         };
         if value < 0 {
             return malformed(e, format!("{what} can't be negative, got {value}"));
@@ -433,7 +443,7 @@ impl Reader {
         Ok(value)
     }
 
-    fn amounts(&mut self, e: &SExpr, what: &str) -> Result<Vec<i64>, ScpError> {
+    fn amounts(&self, e: &SExpr, what: &str) -> Result<Vec<i64>, ScpError> {
         let items = list(e, &format!("a cumulative {what} list"))?;
         items.iter().map(|item| self.amount(item, what)).collect()
     }
@@ -537,6 +547,17 @@ impl Reader {
                 let [vars] = args else { return wrong() };
                 let vars = self.var_list(vars, "an all_different variable list")?;
                 self.post(label, AllDifferent::new(&vars))
+            }
+            "all_different_except" => {
+                let [vars, excluded] = args else {
+                    return wrong();
+                };
+                let vars = self.var_list(vars, "an all_different_except variable list")?;
+                let excluded: Vec<i64> = list(excluded, "the excluded values")?
+                    .iter()
+                    .map(|e| integer(e, "an excluded value"))
+                    .collect::<Result<_, _>>()?;
+                self.post(label, AllDifferent::new(&vars).except(&excluded))
             }
             "min" | "max" => {
                 // CakePB-CP's binary form: (label max x y result).
@@ -1057,6 +1078,32 @@ mod tests {
                 "enumerate"
             )),
             3
+        );
+        // GCS's all_different_except cases: sat, unsat, and a repeated
+        // variable forced into the excluded values.
+        assert_eq!(
+            count(&doc(
+                "(A 0 2) (B 0 2)",
+                "(_1 all_different_except (A B) (2))",
+                "enumerate"
+            )),
+            7
+        );
+        assert_eq!(
+            count(&doc(
+                "(A 0 2) (B 0 2) (C 0 2) (D 0 2)",
+                "(_1 all_different_except (A B C D) ())",
+                "enumerate"
+            )),
+            0
+        );
+        assert_eq!(
+            count(&doc(
+                "(X -4 6) (Y -4 6) (Z 0 2)",
+                "(_1 all_different_except (X X Y Z Y) (-2 3))",
+                "enumerate"
+            )),
+            12
         );
         // Wildcards: (1 * 3) and (* 2 *) over 1..3 has 11 solutions.
         let v = "(a 1 3) (b 1 3) (c 1 3)";

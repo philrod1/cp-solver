@@ -230,6 +230,87 @@ fn all_different_pigeonhole() {
     }
 }
 
+/// The labelled helper lines `name`'s proof never deletes.
+fn kept_helpers(name: &str) -> Vec<String> {
+    let pbp = std::fs::read_to_string(stem(name).with_extension("pbp")).unwrap();
+    let deleted = deleted_labels(&pbp);
+    pbp.lines()
+        .filter(|l| l.starts_with("@pl"))
+        .filter(|l| !deleted.contains(&l.split_whitespace().next().unwrap()))
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn all_different_pigeonhole_fails_at_the_root() {
+    // Six pigeons, five holes: one Hall argument, no search.
+    let mut m = Model::new();
+    let v: Vec<VarId> = (0..6)
+        .map(|i| m.int_var_named(&format!("p{i}"), 1, 5))
+        .collect();
+    m.post_named("holes", AllDifferent::new(&v)).unwrap();
+    assert_eq!(enumerate_checked("ad_php_6", &m, VarOrder::InputOrder), 0);
+    let pbp = std::fs::read_to_string(stem("ad_php_6").with_extension("pbp")).unwrap();
+    assert!(!pbp.lines().any(|l| l.starts_with("a ")));
+    // The failure and the final empty clause; nothing from search.
+    assert_eq!(pbp.lines().filter(|l| l.starts_with("rup ")).count(), 2);
+    // What stays is one "at most one pigeon" line per hole.
+    let kept = kept_helpers("ad_php_6");
+    assert_eq!(kept.len(), 5, "{kept:#?}");
+    assert!(kept.iter().all(|l| l.contains(" pol ")), "{kept:#?}");
+}
+
+#[test]
+fn all_different_violators_during_search() {
+    // z comes first and takes 0, 1 or 2, leaving the three other terms two
+    // values between them: z = 1 leaves {0, 2}, with a hole. Only z = 3
+    // works. The offsets put every term in 0..=2.
+    let mut m = Model::new();
+    let z = m.int_var_named("z", 0, 3);
+    let d = [(0, 2), (-1, 1), (-2, 0)];
+    let y: Vec<(VarId, i64)> = d
+        .iter()
+        .enumerate()
+        .map(|(i, &(lo, hi))| (m.int_var_named(&format!("y{i}"), lo, hi), i as i64))
+        .collect();
+    let terms = [vec![(z, 0)], y].concat();
+    m.post_named("ad", AllDifferent::with_offsets(&terms))
+        .unwrap();
+    for order in [VarOrder::InputOrder, VarOrder::SmallestDomain] {
+        let name = format!("ad_search_{order:?}");
+        assert_eq!(enumerate_checked(&name, &m, order), 6);
+    }
+    // Three Hall arguments, one per value, each kept for the next.
+    let kept = kept_helpers("ad_search_InputOrder");
+    assert_eq!(kept.len(), 3, "{kept:#?}");
+    assert!(kept.iter().all(|l| l.contains(" pol ")), "{kept:#?}");
+}
+
+#[test]
+fn all_different_hall_sets_at_the_root() {
+    // {x, y} hold {1, 2}, so z = 3; {x, y, z} hold {1, 2, 3}, so w is 4 or
+    // 5. Search only has to choose x and w.
+    let mut m = Model::new();
+    let w = m.int_var_named("w", 1, 5);
+    let z = m.int_var_named("z", 1, 3);
+    let x = m.int_var_named("x", 1, 2);
+    let y = m.int_var_named("y", 1, 2);
+    m.post_named("ad", AllDifferent::new(&[w, z, x, y]))
+        .unwrap();
+    assert_eq!(
+        enumerate_checked("ad_hall_sets", &m, VarOrder::InputOrder),
+        4
+    );
+    let pbp = std::fs::read_to_string(stem("ad_hall_sets").with_extension("pbp")).unwrap();
+    assert!(!pbp.lines().any(|l| l.starts_with("a ")));
+    // No branch fails: GAC leaves only solutions.
+    assert_eq!(solx_lines("ad_hall_sets"), 4);
+    assert!(
+        pbp.lines().filter(|l| l.contains(" pol ")).count() >= 2,
+        "{pbp}"
+    );
+}
+
 #[test]
 fn all_different_permutations() {
     let mut m = Model::new();
@@ -869,6 +950,35 @@ proptest! {
         };
         let expected = count(&domains, &|v| cliques.iter().all(|c| distinct(v, c)));
         prop_assert_eq!(enumerate_checked("random_ad", &m, order(input_order)), expected);
+    }
+
+    #[test]
+    fn random_all_different_except_models(
+        (domains, cliques) in domains(2..=5).prop_flat_map(|d| {
+            let n = d.len();
+            // Repeated variables too: they must take an excluded value.
+            let clique = prop::collection::vec((0..n, -2i64..=2), 2..=4);
+            let excluded = prop::collection::vec(-3i64..=3, 0..=2);
+            (Just(d), prop::collection::vec((clique, excluded), 1..=2))
+        }),
+        input_order: bool,
+    ) {
+        let mut m = Model::new();
+        let vars = model_vars(&mut m, &domains);
+        for (clique, excluded) in &cliques {
+            let terms: Vec<(VarId, i64)> = clique.iter().map(|&(i, a)| (vars[i], a)).collect();
+            m.post(AllDifferent::with_offsets(&terms).except(excluded));
+        }
+        let distinct = |v: &[i64], (clique, excluded): &(Terms, Vec<i64>)| {
+            let values: Vec<i64> = clique
+                .iter()
+                .map(|&(i, a)| v[i] + a)
+                .filter(|u| !excluded.contains(u))
+                .collect();
+            values.iter().enumerate().all(|(k, x)| !values[..k].contains(x))
+        };
+        let expected = count(&domains, &|v| cliques.iter().all(|c| distinct(v, c)));
+        prop_assert_eq!(enumerate_checked("random_ade", &m, order(input_order)), expected);
     }
 
     #[test]

@@ -74,6 +74,11 @@ impl Line {
     pub(crate) fn row(constraint: &str, role: &str) -> Self {
         Line(format!("c[{constraint}][{role}]"))
     }
+
+    /// The row `@c[name]` of a constraint encoded as one row.
+    pub(crate) fn whole(constraint: &str) -> Self {
+        Line(format!("c[{constraint}]"))
+    }
 }
 
 /// A flag fully reified against an inequality: true exactly when it holds.
@@ -240,6 +245,11 @@ pub(crate) trait ProofLogger {
 
     /// The atom `x ≥ v`, defined if it isn't yet.
     fn ge_atom(&mut self, _x: VarId, _v: i64) -> GeAtom {
+        unreachable!("only called while logging")
+    }
+
+    /// The atom `x = v`, defined if it isn't yet.
+    fn eq_atom(&mut self, _x: VarId, _v: i64) -> PbLit {
         unreachable!("only called while logging")
     }
 
