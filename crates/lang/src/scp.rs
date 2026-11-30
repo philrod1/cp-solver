@@ -426,12 +426,16 @@ impl Reader {
     }
 
     /// A cumulative length, height or capacity: a constant, not negative.
-    fn amount(&mut self, e: &SExpr, what: &str) -> Result<i64, ScpError> {
-        let v = self.var(e)?;
-        let Some(value) = self.model.constant_value(v) else {
+    /// Read directly, so it doesn't become a variable of the model.
+    fn amount(&self, e: &SExpr, what: &str) -> Result<i64, ScpError> {
+        let a = atom(e, "a variable")?;
+        if self.vars.contains_key(a) {
             let message =
                 "cumulative with variable lengths, heights or capacity isn't supported yet";
             return Err(error(ErrorKind::Unsupported, e, message));
+        }
+        let Some(value) = parse_integer(a) else {
+            return malformed(e, format!("unknown variable '{a}'"));
         };
         if value < 0 {
             return malformed(e, format!("{what} can't be negative, got {value}"));
@@ -439,7 +443,7 @@ impl Reader {
         Ok(value)
     }
 
-    fn amounts(&mut self, e: &SExpr, what: &str) -> Result<Vec<i64>, ScpError> {
+    fn amounts(&self, e: &SExpr, what: &str) -> Result<Vec<i64>, ScpError> {
         let items = list(e, &format!("a cumulative {what} list"))?;
         items.iter().map(|item| self.amount(item, what)).collect()
     }
