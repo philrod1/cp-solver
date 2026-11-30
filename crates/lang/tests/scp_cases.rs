@@ -21,7 +21,7 @@ use common::{Chain, Proof, Run, Tally, cake_chain, keywords, run, run_with_proof
 
 /// Constraints whose encodings aren't yet CakePB-CP's, so their proofs
 /// can't pass its chain.
-const NOT_YET_CAKE: &[&str] = &["regular", "cumulative"];
+const NOT_YET_CAKE: &[&str] = &["regular"];
 
 #[test]
 fn gcs_scp_cases() {
