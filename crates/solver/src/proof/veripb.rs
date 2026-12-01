@@ -336,11 +336,12 @@ impl ProofLogger for VeriPb {
     }
 
     fn solution(&mut self, values: &[i64]) {
-        let atoms: Vec<PbLit> = values
+        let mut atoms: Vec<PbLit> = values
             .iter()
             .enumerate()
             .map(|(i, &v)| self.atom(Lit::Eq(VarId(i as u32), v)))
             .collect();
+        atoms.extend(self.enc.witnesses.iter().flat_map(|w| w(values)));
         self.line
             .push_str(if self.optimising { "soli" } else { "solx" });
         for atom in atoms {
