@@ -119,19 +119,35 @@ impl Automaton {
 
     /// Whether some run over `word` ends in an accepting state.
     pub fn accepts(&self, word: &[i64]) -> bool {
+        self.accepting_run(word).is_some()
+    }
+
+    /// A run over `word` that ends in an accepting state, as the state
+    /// after each prefix (so one more state than symbols), if there is one.
+    pub fn accepting_run(&self, word: &[i64]) -> Option<Vec<usize>> {
         let k = self.num_states();
+        // came_from[i][t]: a state at layer i that moves to t on word[i].
+        let mut came_from: Vec<Vec<Option<usize>>> = Vec::with_capacity(word.len());
         let mut current = vec![false; k];
         current[0] = true;
         for &symbol in word {
-            let mut next = vec![false; k];
+            let mut from = vec![None; k];
             for q in (0..k).filter(|&q| current[q]) {
                 for t in self.targets(q, symbol) {
-                    next[t] = true;
+                    from[t].get_or_insert(q);
                 }
             }
-            current = next;
+            current = from.iter().map(Option::is_some).collect();
+            came_from.push(from);
         }
-        (0..k).any(|q| current[q] && self.is_accepting(q))
+        let mut state = (0..k).find(|&q| current[q] && self.is_accepting(q))?;
+        let mut run = vec![state];
+        for from in came_from.iter().rev() {
+            state = from[state].expect("every state marked has a predecessor");
+            run.push(state);
+        }
+        run.reverse();
+        Some(run)
     }
 
     /// The `(symbol, target)` transitions leaving `state`, by symbol.
@@ -147,18 +163,23 @@ impl Automaton {
     }
 }
 
-/// `flags[i][q]`: "after reading `i` values, the automaton can be in state
-/// `q`".
-type Flags = Arc<Mutex<Vec<Vec<PbLit>>>>;
+/// What the encoding shares with the propagator: `flags[i][q]`, "after
+/// reading `i` values, the run is in state `q`", and each position's
+/// declared bounds. Empty when no proof is being written.
+#[derive(Debug, Default)]
+struct Encoded {
+    flags: Vec<Vec<PbLit>>,
+    declared: Vec<(i64, i64)>,
+}
 
 #[derive(Clone, Debug)]
 pub struct Regular {
     vars: Vec<VarId>,
     automaton: Automaton,
-    /// The state flags, shared by the encoding and the propagator: `encode`
-    /// creates them, and the propagator names them in its proof steps.
-    /// Empty when no proof is being written. GCS calls this the bridge.
-    flags: Flags,
+    /// Shared by the encoding and the propagator: `encode` creates the
+    /// flags, and the propagator names them in its proof steps. GCS calls
+    /// this the bridge.
+    encoded: Arc<Mutex<Encoded>>,
 }
 
 impl Regular {
@@ -166,7 +187,7 @@ impl Regular {
         Self {
             vars: vars.to_vec(),
             automaton,
-            flags: Flags::default(),
+            encoded: Arc::default(),
         }
     }
 }
@@ -176,68 +197,71 @@ impl Constraint for Regular {
         engine.add(Box::new(Prop {
             vars: self.vars.clone(),
             automaton: self.automaton.clone(),
-            flags: Arc::clone(&self.flags),
+            encoded: Arc::clone(&self.encoded),
+            chains_derived: false,
         }));
     }
 
-    /// With a flag `x[name][i_q]` for each layer `i` and state `q`, true
-    /// exactly when the automaton can be in `q` after reading `i` values:
+    /// As CakePB-CP writes it, with a flag `x[name][i_q][st]` for each
+    /// layer `i` and state `q`, true when the run is in `q` after reading
+    /// `i` values:
     ///
     /// ```text
-    /// @c[name][start]         state 0, and no other, in layer 0
-    /// @c[name][accept]        an accepting state in layer n
-    /// @c[name][f{i}_{q}_{v}]  in q at layer i ∧ xᵢ = v ⇒ in every state of δ(q, v)
+    /// @c[name][pos{i}al1]     at least one state in layer i
+    /// @c[name][pos{i}am1]     at most one state in layer i
+    /// @c[name][st{n}al1]      an accepting state in layer n
+    /// @c[name][st0]           state 0 in layer 0
+    /// @c[name][{i}_{q}_{j}t]  in q at layer i ∧ xᵢ = v ⇒ in some state of δ(q, v)
     ///                         at layer i + 1
-    /// @c[name][b{i}_{t}_{v}]  in t at layer i + 1 ∧ xᵢ = v ⇒ in some p at layer i
-    ///                         with t ∈ δ(p, v)
     /// ```
     ///
-    /// for every value `v` in `xᵢ`'s declared domain (`f` rows only where
-    /// δ(q, v) isn't empty). Fixing the values fixes every flag, so each
-    /// solution has exactly one assignment to them.
+    /// for every state `q` and the `j`th value `v` of `xᵢ`'s declared
+    /// domain (with δ(q, v) empty, the row rules out `q` and `v` together).
+    /// The values fix the flags by unit propagation when the automaton is
+    /// deterministic. When it isn't, they may not, so each solution line
+    /// also names the flags of one accepting run.
     fn encode(&self, opb: &mut OpbEncoder<'_>) -> Result<(), NotEncodable> {
         let (n, k) = (self.vars.len(), self.automaton.num_states());
         let flags: Vec<Vec<PbLit>> = (0..=n)
-            .map(|i| (0..k).map(|q| opb.indexed_flag(&[i, q])).collect())
+            .map(|i| (0..k).map(|q| opb.annotated_flag(&[i, q], "st")).collect())
             .collect();
 
-        let start = (0..k)
-            .map(|q| (1, if q == 0 { flags[0][q] } else { !flags[0][q] }))
-            .collect();
-        opb.row("start", &Ineq::ge(start, k as i128));
+        for (i, layer) in flags.iter().enumerate() {
+            let ones = || layer.iter().map(|&f| (1, f)).collect();
+            opb.row(&format!("pos{i}al1"), &Ineq::ge(ones(), 1));
+            opb.row(&format!("pos{i}am1"), &Ineq::le(ones(), 1));
+        }
         let accepting = (0..k)
             .filter(|&q| self.automaton.is_accepting(q))
             .map(|q| flags[n][q]);
-        opb.row("accept", &Ineq::clause(accepting));
+        opb.row(&format!("st{n}al1"), &Ineq::clause(accepting));
+        opb.row("st0", &Ineq::clause([flags[0][0]]));
 
         for (i, &x) in self.vars.iter().enumerate() {
             let (lo, hi) = opb.declared(x);
-            for v in lo..=hi {
+            for (j, v) in (lo..=hi).enumerate() {
                 let is_v = opb.eq(x, v);
-                let mut preds = vec![Vec::new(); k];
                 for q in 0..k {
-                    let targets: Vec<usize> = self.automaton.targets(q, v).collect();
-                    if targets.is_empty() {
-                        continue;
-                    }
-                    for &t in &targets {
-                        preds[t].push(q);
-                    }
-                    let all = targets.iter().map(|&t| (1, flags[i + 1][t])).collect();
-                    let row = Ineq::ge(all, targets.len() as i128)
-                        .implied_by(flags[i][q])
-                        .implied_by(is_v);
-                    opb.row(&format!("f{i}_{q}_{v}"), &row);
-                }
-                for (t, ps) in preds.iter().enumerate() {
-                    let some = ps.iter().map(|&p| flags[i][p]);
-                    let row = Ineq::clause([!flags[i + 1][t], !is_v].into_iter().chain(some));
-                    opb.row(&format!("b{i}_{t}_{v}"), &row);
+                    let targets = self.automaton.targets(q, v).map(|t| flags[i + 1][t]);
+                    let row = Ineq::clause([!flags[i][q], !is_v].into_iter().chain(targets));
+                    opb.row(&format!("{i}_{q}_{j}t"), &row);
                 }
             }
         }
 
-        *self.flags.lock().unwrap() = flags;
+        let (vars, automaton, run_flags) =
+            (self.vars.clone(), self.automaton.clone(), flags.clone());
+        opb.witness(Box::new(move |values| {
+            let word: Vec<i64> = vars.iter().map(|x| values[x.index()]).collect();
+            let run = automaton.accepting_run(&word).unwrap_or_default();
+            run.iter()
+                .enumerate()
+                .map(|(i, &q)| run_flags[i][q])
+                .collect()
+        }));
+
+        let declared = self.vars.iter().map(|&x| opb.declared(x)).collect();
+        *self.encoded.lock().unwrap() = Encoded { flags, declared };
         Ok(())
     }
 }
@@ -245,7 +269,41 @@ impl Constraint for Regular {
 struct Prop {
     vars: Vec<VarId>,
     automaton: Automaton,
-    flags: Flags,
+    encoded: Arc<Mutex<Encoded>>,
+    /// Whether the backward chains are in the proof yet.
+    chains_derived: bool,
+}
+
+/// Derive, once, a backward chain for each position `i`, state `t` and
+/// value `v` of `xᵢ`'s declared domain: "in t at layer i + 1 ∧ xᵢ = v ⇒ in
+/// some p at layer i with t ∈ δ(p, v)". Each is RUP: assume the opposite,
+/// and layer i + 1's at-most-one rules out its other states, so the
+/// forward row on `v` of every state at layer i that isn't such a `p`
+/// rules that state out too, against layer i's at-least-one. The chains
+/// serve the rest of the proof, and are never deleted.
+fn derive_backward_chains(
+    ctx: &mut PropagationContext<'_>,
+    vars: &[VarId],
+    automaton: &Automaton,
+    encoded: &Encoded,
+) {
+    let flags = &encoded.flags;
+    let k = automaton.num_states();
+    for (i, (&x, &(lo, hi))) in vars.iter().zip(&encoded.declared).enumerate() {
+        for v in lo..=hi {
+            let is_v = ctx.proof.eq_atom(x, v);
+            let mut preds = vec![Vec::new(); k];
+            for (q, &in_q) in flags[i].iter().enumerate() {
+                for t in automaton.targets(q, v) {
+                    preds[t].push(in_q);
+                }
+            }
+            for (t, ps) in preds.into_iter().enumerate() {
+                let chain = [!flags[i + 1][t], !is_v].into_iter().chain(ps);
+                ctx.proof.rup_line(&Ineq::clause(chain));
+            }
+        }
+    }
 }
 
 /// The states marked in `layer`.
@@ -254,10 +312,10 @@ fn marked(layer: &[bool]) -> impl Iterator<Item = usize> + '_ {
 }
 
 /// Log "reason => not in state t at layer i" for every unreachable state,
-/// from layer 1 on (layer 0 is the `start` row). Each is RUP: assume it,
-/// and its `b` rows rule out every value of xᵢ₋₁, since each one would
-/// need a predecessor that is already ruled out. Returns the lines, which
-/// serve every step of the call.
+/// from layer 1 on (at layer 0, `st0` and the at-most-one rule them out).
+/// Each is RUP: assume it, and its backward chains rule out every value of
+/// xᵢ₋₁, since each one would need a predecessor that is already ruled
+/// out. Returns the lines, which serve every step of the call.
 fn log_unreachable(
     ctx: &mut PropagationContext<'_>,
     reason: &[Lit],
@@ -274,18 +332,18 @@ fn log_unreachable(
 }
 
 /// Log "reason => in some alive state at layer j", for each layer from the
-/// one before last down to `lowest`. At the last layer this is the `accept`
-/// row once the unreachable states are out.
+/// one before last down to `lowest`. At the last layer this is the
+/// `st{n}al1` row once the unreachable states are out.
 ///
 /// A dead state can still be reachable, so its flag can be true in a
 /// solution; the argument is about the alive states as a group. Before the
 /// lemma for layer j, a helper for each alive t at layer j + 1: "in some
 /// alive state at layer j, or not in t at layer j + 1". Each is RUP: assume
 /// the opposite, and every value of xⱼ that leads into t from a reachable
-/// state leads from an alive one, so its `b` row rules it out. The lemma is
-/// then RUP from the helpers and the lemma for layer j + 1, after which the
-/// helpers have served and are deleted. Returns the lemmas, which serve
-/// the removals.
+/// state leads from an alive one, so its backward chain rules it out. The
+/// lemma is then RUP from the helpers and the lemma for layer j + 1, after
+/// which the helpers have served and are deleted. Returns the lemmas,
+/// which serve the removals.
 fn log_alive_layers(
     ctx: &mut PropagationContext<'_>,
     reason: &[Lit],
@@ -387,9 +445,13 @@ impl Propagator for Prop {
         } else {
             Vec::new()
         };
-        let guard = self.flags.lock().unwrap();
+        let guard = self.encoded.lock().unwrap();
         // No flags means no encoding was written, so there's nothing to name.
-        let flags = (ctx.is_logging() && !guard.is_empty()).then_some(guard.as_slice());
+        let flags = (ctx.is_logging() && !guard.flags.is_empty()).then_some(guard.flags.as_slice());
+        if flags.is_some() && !self.chains_derived {
+            derive_backward_chains(ctx, &self.vars, &self.automaton, &guard);
+            self.chains_derived = true;
+        }
         let why = Justification::Rup(Reason::Lits(&reason));
 
         // Lines that serve every step of this call, deleted once it is done.
@@ -398,7 +460,7 @@ impl Propagator for Prop {
             lines = log_unreachable(ctx, &reason, flags, &reach);
         }
         if dead_end {
-            // No accepting state is reachable, so the `accept` row is empty.
+            // No accepting state is reachable, so the `st{n}al1` row is empty.
             let result = ctx.fail(why);
             ctx.proof.delete(&lines);
             return result;

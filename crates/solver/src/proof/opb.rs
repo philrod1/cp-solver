@@ -8,8 +8,9 @@
 //!   values, a two's-complement sign bit `i[x][sign]`;
 //! - the declared bounds as rows `@i[x][lb]` and `@i[x][ub]`;
 //! - constraint rows `@c[name][role]`, and flags `b[name][role]`, or
-//!   `x[name][i]` / `x[name][i_j]` when they are numbered, or
-//!   `v[name][i_j][annotation]` when they are indexed by values;
+//!   `x[name][i]` / `x[name][i_j]` (`x[name][i_j][annotation]`) when they
+//!   are numbered, or `v[name][i_j][annotation]` when they are indexed by
+//!   values;
 //! - atoms `i[x][geV]` (x ≥ V) and `i[x][eqV]` (x = V), for constraints
 //!   whose rows need them, defined by rows `@i[x][geV][r]` and `[f]`.
 
@@ -92,11 +93,15 @@ pub(crate) struct Atoms {
     pub(crate) eq: HashMap<i64, PbLit>,
 }
 
-#[derive(Debug)]
+/// Literals to add to a solution line, from the value of every variable:
+/// for a constraint whose flags the values don't fix by unit propagation.
+pub(crate) type Witness = Box<dyn Fn(&[i64]) -> Vec<PbLit> + Send>;
+
 pub(crate) struct Encoding {
     pub(crate) names: Names,
     pub(crate) ints: Vec<IntBits>,
     pub(crate) atoms: Vec<Atoms>,
+    pub(crate) witnesses: Vec<Witness>,
 }
 
 impl Encoding {
@@ -110,7 +115,12 @@ impl Encoding {
             })
             .collect();
         let atoms = (0..model.num_vars()).map(|_| Atoms::default()).collect();
-        Encoding { names, ints, atoms }
+        Encoding {
+            names,
+            ints,
+            atoms,
+            witnesses: Vec::new(),
+        }
     }
 
     pub(crate) fn int(&self, var: VarId) -> &IntBits {
@@ -193,6 +203,21 @@ impl OpbEncoder<'_> {
             self.constraint_name,
             index.join("_")
         )))
+    }
+
+    /// [`OpbEncoder::indexed_flag`] with an annotation, e.g. `x[name][0_2][st]`.
+    pub(crate) fn annotated_flag(&mut self, index: &[usize], annotation: &str) -> PbLit {
+        let index: Vec<String> = index.iter().map(|i| i.to_string()).collect();
+        PbLit::pos(self.enc.names.fresh(format!(
+            "x[{}][{}][{annotation}]",
+            self.constraint_name,
+            index.join("_")
+        )))
+    }
+
+    /// Add `witness`'s literals to every solution line.
+    pub(crate) fn witness(&mut self, witness: Witness) {
+        self.enc.witnesses.push(witness);
     }
 
     /// A fresh flag numbered by `index` that is true exactly when `ineq`

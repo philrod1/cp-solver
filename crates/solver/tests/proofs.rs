@@ -423,14 +423,16 @@ fn deleted_labels(pbp: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The proof for `name` deletes every labelled line it writes: for a
-/// constraint whose labelled lines are all helpers for one propagation.
-fn every_helper_deleted(name: &str) {
+/// The proof for `name` deletes every labelled line it writes except the
+/// first `kept`: for a constraint whose labelled lines, after those it
+/// keeps for the whole proof, are all helpers for one propagation.
+fn every_helper_deleted(name: &str, kept: usize) {
     let pbp = std::fs::read_to_string(stem(name).with_extension("pbp")).unwrap();
     let mut written: Vec<&str> = pbp
         .lines()
         .filter(|l| l.starts_with("@pl"))
         .filter_map(|l| l.split_whitespace().next())
+        .skip(kept)
         .collect();
     let mut deleted = deleted_labels(&pbp);
     assert!(!written.is_empty(), "{name}: no helpers");
@@ -495,7 +497,8 @@ fn regular_with_several_states_in_a_layer() {
         let expected = count(&[(0, 2); 4], &|v| a.accepts(v));
         let name = format!("regular_helpers_{order:?}");
         assert_eq!(enumerate_checked(&name, &m, order), expected);
-        every_helper_deleted(&name);
+        // A backward chain for each of 4 positions, 4 states and 3 values.
+        every_helper_deleted(&name, 4 * 4 * 3);
     }
 }
 
@@ -520,7 +523,8 @@ fn regular_nondeterministic() {
         m.post_named("r", Regular::new(&x, a.clone())).unwrap();
         let name = format!("regular_nfa_{order:?}");
         assert_eq!(enumerate_checked(&name, &m, order), 16);
-        every_helper_deleted(&name);
+        // A backward chain for each of 5 positions, 4 states and 2 values.
+        every_helper_deleted(&name, 5 * 4 * 2);
     }
 }
 
