@@ -4,12 +4,14 @@
 //! through offsets: in one dimension, `index = p + offset` selects position
 //! p, and every index value must select some position.
 
+use std::sync::{Arc, Mutex};
+
 use super::{Constraint, PropagationContext, Propagator};
 use crate::domain::Conflict;
 use crate::engine::Engine;
 use crate::lit::Lit;
 use crate::model::VarId;
-use crate::proof::{Ineq, Justification, NotEncodable, OpbEncoder, PbLit, Reason};
+use crate::proof::{Ineq, Justification, Line, NotEncodable, OpbEncoder, PbLit, Pol, Reason};
 use crate::store::Event;
 
 /// An entry of an [`Element`] array.
@@ -47,12 +49,18 @@ impl Dim {
     }
 }
 
+/// The constraint's name, once its encoding is written, for the proof steps
+/// that cite its rows: shared by the constraint and the propagator. `None`
+/// when no proof is being written.
+type Bridge = Arc<Mutex<Option<String>>>;
+
 #[derive(Clone, Debug)]
 pub struct Element {
     dims: Vec<Dim>,
     /// Row-major: the last dimension varies fastest.
     entries: Vec<Entry>,
     result: VarId,
+    bridge: Bridge,
 }
 
 impl Element {
@@ -68,6 +76,7 @@ impl Element {
             dims: vec![dim],
             entries: entries.to_vec(),
             result,
+            bridge: Bridge::default(),
         }
     }
 
@@ -110,6 +119,7 @@ impl Element {
             dims,
             entries: rows.iter().flatten().map(|&v| Entry::Val(v)).collect(),
             result,
+            bridge: Bridge::default(),
         }
     }
 
@@ -202,6 +212,7 @@ impl Constraint for Element {
                 opb.row(&format!("{role}{suffix}"), &row);
             }
         }
+        *self.bridge.lock().unwrap() = Some(opb.constraint_name().to_string());
         Ok(())
     }
 }
@@ -297,6 +308,11 @@ impl Prop {
 
     /// Rule 1: an index value goes if none of the entries it selects, with
     /// the other indices as they are, shares a value with `result`.
+    ///
+    /// The proof assumes the value, splits on the other indices' values,
+    /// and refutes each entry that leaves: a constant by RUP, as the rows
+    /// then fix `result` to it; a variable value by value, over the smaller
+    /// of its domain and `result`'s, as the rows make them equal.
     fn index_support(&self, ctx: &mut PropagationContext<'_>) -> Result<(), Conflict> {
         let el = &self.0;
         let live = self.live(ctx);
@@ -318,14 +334,94 @@ impl Prop {
                     Entry::Var(x) => Some(x),
                     Entry::Val(_) => None,
                 }));
-                ctx.remove(dim.var, v, Justification::Rup(Reason::Domains(&vars)))?;
+                let reason = ctx.reason_lits(Reason::Domains(&vars));
+                let mut helpers = Vec::new();
+                if ctx.is_logging() {
+                    let mut assumed = [reason.as_slice(), &[Lit::Eq(dim.var, v)]].concat();
+                    let mut chosen = vec![0; el.dims.len()];
+                    chosen[d] = v;
+                    let others: Vec<usize> = (0..el.dims.len()).filter(|&e| e != d).collect();
+                    let leaf = |ctx: &mut PropagationContext<'_>, assumed: &[Lit], flat: usize| {
+                        self.unequal(ctx, assumed, el.entries[flat])
+                    };
+                    self.refute(ctx, &mut assumed, &mut chosen, &others, &mut helpers, &leaf);
+                }
+                let result = ctx.remove(dim.var, v, Justification::Rup(Reason::Lits(&reason)));
+                ctx.proof.delete(&helpers);
+                result?;
             }
         }
         Ok(())
     }
 
+    /// Lines from which "`assumed` ⇒ `entry` ≠ `result`" follows by RUP,
+    /// where `assumed` selects `entry` and includes the domains of both.
+    fn unequal(
+        &self,
+        ctx: &mut PropagationContext<'_>,
+        assumed: &[Lit],
+        entry: Entry,
+    ) -> Vec<Line> {
+        let Entry::Var(x) = entry else {
+            return Vec::new();
+        };
+        let r = self.0.result;
+        let smaller = if ctx.domain(x).size() <= ctx.domain(r).size() {
+            x
+        } else {
+            r
+        };
+        let values: Vec<i64> = ctx.domain(smaller).iter().collect();
+        values
+            .into_iter()
+            .filter_map(|w| ctx.rup(&[assumed, &[Lit::Eq(smaller, w)]].concat(), &[]))
+            .collect()
+    }
+
+    /// Log lines from which "`assumed` ⇒ ⊥" follows by RUP, splitting on
+    /// the current values of the indices in `split`. For each value, the
+    /// split goes on to the next index, then logs "`assumed` ∧ index = value
+    /// ⇒ ⊥", so the values cascade through the index's atoms. Once every
+    /// index has a value in `chosen`, `leaf` logs what refutes the entry
+    /// they select, given by its flat position.
+    fn refute(
+        &self,
+        ctx: &mut PropagationContext<'_>,
+        assumed: &mut Vec<Lit>,
+        chosen: &mut [i64],
+        split: &[usize],
+        helpers: &mut Vec<Line>,
+        leaf: &Leaf<'_>,
+    ) {
+        let Some((&d, rest)) = split.split_first() else {
+            let flat = self
+                .0
+                .dims
+                .iter()
+                .zip(chosen.iter())
+                .fold(0, |flat, (dim, &v)| {
+                    flat * dim.len + (v - dim.offset) as usize
+                });
+            helpers.extend(leaf(ctx, assumed, flat));
+            return;
+        };
+        let var = self.0.dims[d].var;
+        let values: Vec<i64> = ctx.domain(var).iter().collect();
+        for v in values {
+            chosen[d] = v;
+            assumed.push(Lit::Eq(var, v));
+            self.refute(ctx, assumed, chosen, rest, helpers, leaf);
+            helpers.extend(ctx.rup(assumed, &[]));
+            assumed.pop();
+        }
+    }
+
     /// Rule 2: a value of `result` goes if none of the entries the indices
     /// can still select can take it.
+    ///
+    /// The proof assumes the value and splits on every index. Each entry
+    /// that leaves is refuted by RUP: the rows fix it to the value, which
+    /// the reason excludes.
     fn result_support(&self, ctx: &mut PropagationContext<'_>) -> Result<(), Conflict> {
         let el = &self.0;
         let live = self.live(ctx);
@@ -339,10 +435,20 @@ impl Prop {
             }
             let mut reason = ctx.reason_lits(Reason::Domains(&self.index_vars()));
             reason.extend(live.iter().filter_map(|&(flat, _)| match el.entries[flat] {
-                Entry::Var(x) => Some(Lit::Neq(x, r)),
+                Entry::Var(x) => Some(excludes(ctx, x, r)),
                 Entry::Val(_) => None,
             }));
-            ctx.remove(el.result, r, Justification::Rup(Reason::Lits(&reason)))?;
+            let mut helpers = Vec::new();
+            if ctx.is_logging() {
+                let mut assumed = [reason.as_slice(), &[Lit::Eq(el.result, r)]].concat();
+                let mut chosen = vec![0; el.dims.len()];
+                let all: Vec<usize> = (0..el.dims.len()).collect();
+                let leaf = |_: &mut PropagationContext<'_>, _: &[Lit], _: usize| Vec::new();
+                self.refute(ctx, &mut assumed, &mut chosen, &all, &mut helpers, &leaf);
+            }
+            let result = ctx.remove(el.result, r, Justification::Rup(Reason::Lits(&reason)));
+            ctx.proof.delete(&helpers);
+            result?;
         }
         Ok(())
     }
@@ -350,6 +456,10 @@ impl Prop {
     /// Rule 3: once every index is fixed, the entry they select loses the
     /// values `result` can't take. (`result` losing the values the entry
     /// can't take is rule 2.)
+    ///
+    /// A value is one RUP step: the rows make the entry equal to `result`.
+    /// A bound is a `pol` first, of the entry's row with `result`'s bound,
+    /// as `MinMax` does it, so it costs one line however far it moves.
     fn fixed_index(&self, ctx: &mut PropagationContext<'_>) -> Result<(), Conflict> {
         let el = &self.0;
         let Some(flat) = el.dims.iter().try_fold(0, |flat, dim| {
@@ -361,21 +471,73 @@ impl Prop {
         let Entry::Var(x) = el.entries[flat] else {
             return Ok(());
         };
-        let mut vars = self.index_vars();
-        vars.push(el.result);
-        let why = Justification::Rup(Reason::Domains(&vars));
-        let (lo, hi) = (ctx.domain(el.result).lower(), ctx.domain(el.result).upper());
-        ctx.set_lower(x, lo, why)?;
-        ctx.set_upper(x, hi, why)?;
+        let fixed: Vec<Lit> = el
+            .dims
+            .iter()
+            .map(|dim| Lit::Eq(dim.var, ctx.domain(dim.var).lower()))
+            .collect();
+        let name = el
+            .bridge
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|_| ctx.is_logging());
+        let row = |suffix: &str| {
+            let role: Vec<String> = el.coords(flat).iter().map(usize::to_string).collect();
+            name.as_ref()
+                .map(|name| Line::row(name, &format!("{}{suffix}", role.join("_"))))
+        };
+        let r = el.result;
+        let (lo, hi) = (ctx.domain(r).lower(), ctx.domain(r).upper());
+        if ctx.domain(x).lower() < lo {
+            // entry − result ≥ 0, plus result ≥ lo
+            let helper = row("ge").map(|row| {
+                let half = ctx.proof.ge_atom(r, lo).flag.implies;
+                ctx.proof.pol(Pol::default().add(&row, 1).add(&half, 1))
+            });
+            let reason = [fixed.as_slice(), &[Lit::Ge(r, lo)]].concat();
+            let result = ctx.set_lower(x, lo, Justification::Rup(Reason::Lits(&reason)));
+            ctx.proof.delete(helper.as_slice());
+            result?;
+        }
+        if ctx.domain(x).upper() > hi {
+            // result − entry ≥ 0, plus result ≤ hi
+            let helper = row("le").map(|row| {
+                let half = ctx.proof.ge_atom(r, hi + 1).flag.implied_by;
+                ctx.proof.pol(Pol::default().add(&row, 1).add(&half, 1))
+            });
+            let reason = [fixed.as_slice(), &[Lit::Lt(r, hi + 1)]].concat();
+            let result = ctx.set_upper(x, hi, Justification::Rup(Reason::Lits(&reason)));
+            ctx.proof.delete(helper.as_slice());
+            result?;
+        }
         let missing: Vec<i64> = ctx
             .domain(x)
             .iter()
-            .filter(|&v| !ctx.domain(el.result).contains(v))
+            .filter(|&v| !ctx.domain(r).contains(v))
             .collect();
         for v in missing {
-            ctx.remove(x, v, why)?;
+            let reason = [fixed.as_slice(), &[excludes(ctx, r, v)]].concat();
+            ctx.remove(x, v, Justification::Rup(Reason::Lits(&reason)))?;
         }
         Ok(())
+    }
+}
+
+/// What [`Prop::refute`] logs for one entry: given what is assumed and the
+/// entry's flat position, lines from which "assumed ⇒ ⊥" follows by RUP.
+type Leaf<'a> = dyn Fn(&mut PropagationContext<'_>, &[Lit], usize) -> Vec<Line> + 'a;
+
+/// A literal, true now, that says `x` isn't `v`: a bound if `v` is beyond
+/// one, so the literal doesn't name a value outside the domain.
+fn excludes(ctx: &PropagationContext<'_>, x: VarId, v: i64) -> Lit {
+    let d = ctx.domain(x);
+    if v < d.lower() {
+        Lit::Ge(x, d.lower())
+    } else if v > d.upper() {
+        Lit::Lt(x, d.upper() + 1)
+    } else {
+        Lit::Neq(x, v)
     }
 }
 

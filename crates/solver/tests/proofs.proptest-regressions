@@ -3,3 +3,5 @@
 # novel cases are generated.
 
 cc 1fbc78f7e7962284dc7ec3b8920a07f3af72cb78661747bd728710fb8c04d2c1 # shrinks to (domains, constraints) = ([(0, 0)], [([(0, 0)], 1, true)]), input_order = false
+cc 84354e47573e2ba95a298e1c69e3f4127f9645a2b3bca38fadc77b20b9189df2 # shrinks to domains = [(-2, -1), (0, 1), (-2, 0)], rows = [[0, 1, 1]], offsets = (-1, -1), input_order = false
+cc c6ee0c27e7f797b9920b2f28d2f25d2687994605c83a9853ea863e1d0dd50e7d # shrinks to (domains, entries) = ([(0, 1), (-4, -3), (-3, -2)], [Ok(0), Ok(0), Ok(2), Ok(2)]), offset = -2, input_order = false
