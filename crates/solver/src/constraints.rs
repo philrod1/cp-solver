@@ -6,6 +6,7 @@
 
 mod all_different;
 mod cumulative;
+mod element;
 mod linear;
 mod min_max;
 mod not_equal;
@@ -14,6 +15,7 @@ mod table;
 
 pub use all_different::AllDifferent;
 pub use cumulative::Cumulative;
+pub use element::{Element, Entry};
 pub use linear::Linear;
 pub use min_max::MinMax;
 pub use not_equal::NotEqual;
