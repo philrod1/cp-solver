@@ -13,6 +13,8 @@ mod opb;
 mod pb;
 mod veripb;
 
+#[cfg(test)]
+pub(crate) use opb::{Encoding, write_opb};
 pub use opb::{NotEncodable, OpbEncoder};
 pub(crate) use pb::{Ineq, PbLit};
 pub(crate) use veripb::VeriPb;

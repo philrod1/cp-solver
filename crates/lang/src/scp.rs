@@ -26,8 +26,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use solver::{
-    AllDifferent, Automaton, Cell, Constraint, Cumulative, Linear, MinMax, Model, NotEqual,
-    Regular, Table, VarId,
+    AllDifferent, Automaton, Cell, Constraint, Cumulative, Element, Entry, Linear, MinMax, Model,
+    NotEqual, Regular, Table, VarId,
 };
 
 use crate::sexpr::{self, Node, SExpr, SExprError, Span};
@@ -218,6 +218,20 @@ pub const CONSTRAINTS: &[ConstraintKind] = &[
         &["x", "y", "result"],
         "result is the greater of x and y",
         "x y z",
+    ),
+    kind(
+        "element",
+        &["(entry ...)", "(index offset)", "result"],
+        "result is the entry the index selects; index = offset selects the \
+         first entry, and the index must select one",
+        "(x 1 y) (z 0) y",
+    ),
+    kind(
+        "element_2d",
+        &["((value ...) ...)", "(i offset)", "(j offset)", "result"],
+        "result is the value in row i, column j of a matrix of integers; \
+         i = offset selects the first row, and j = offset the first column",
+        "((0 1) (2 3)) (x 0) (y 0) z",
     ),
     kind(
         "table",
@@ -425,6 +439,26 @@ impl Reader {
         list(e, what)?.iter().map(|v| self.var(v)).collect()
     }
 
+    /// An element entry: a declared variable, or an integer kept as one.
+    fn entry(&self, e: &SExpr) -> Result<Entry, ScpError> {
+        let a = atom(e, "an element entry")?;
+        if let Some(&v) = self.vars.get(a) {
+            return Ok(Entry::Var(v));
+        }
+        match parse_integer(a) {
+            Some(value) => Ok(Entry::Val(value)),
+            None => malformed(e, format!("unknown variable '{a}'")),
+        }
+    }
+
+    /// An element index, `(var offset)`.
+    fn index(&mut self, e: &SExpr) -> Result<(VarId, i64), ScpError> {
+        let [var, offset] = list(e, "an element index")? else {
+            return malformed(e, "an element index is (var offset)");
+        };
+        Ok((self.var(var)?, integer(offset, "an index offset")?))
+    }
+
     /// A cumulative length, height or capacity: a constant, not negative.
     /// Read directly, so it doesn't become a variable of the model.
     fn amount(&self, e: &SExpr, what: &str) -> Result<i64, ScpError> {
@@ -580,6 +614,44 @@ impl Reader {
                     MinMax::max(&vars, result)
                 };
                 self.post(label, constraint)
+            }
+            "element" => {
+                let [entries, index, result] = args else {
+                    return wrong();
+                };
+                let entries = list(entries, "an element entry list")?
+                    .iter()
+                    .map(|e| self.entry(e))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let (index, offset) = self.index(index)?;
+                let result = self.var(result)?;
+                self.post(label, Element::new(&entries, index, result).offset(offset))
+            }
+            "element_2d" => {
+                let [matrix, i, j, result] = args else {
+                    return wrong();
+                };
+                let rows = list(matrix, "an element_2d matrix")?
+                    .iter()
+                    .map(|row| {
+                        list(row, "a matrix row")?
+                            .iter()
+                            .map(|e| match self.entry(e)? {
+                                Entry::Val(v) => Ok(v),
+                                Entry::Var(_) => {
+                                    let message =
+                                        "element_2d with variable entries isn't supported";
+                                    Err(error(ErrorKind::Unsupported, e, message))
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect::<Result<Vec<Vec<i64>>, ScpError>>()?;
+                if rows.iter().any(|row| row.len() != rows[0].len()) {
+                    return malformed(matrix, "the rows of a matrix must have the same length");
+                }
+                let (i, j, result) = (self.index(i)?, self.index(j)?, self.var(result)?);
+                self.post(label, Element::matrix(&rows, i, j, result))
             }
             "table" => {
                 let [rows, vars] = args else { return wrong() };
@@ -1129,6 +1201,20 @@ mod tests {
             )),
             4
         );
+    }
+
+    #[test]
+    fn element_matrices_and_indices() {
+        let v = "(i 0 1) (j 0 1) (r 0 3)";
+        let read = |c: &str| read_scp(&doc(v, c, "enumerate"));
+        let e = read("(c element_2d ((0 1) (2 r)) (i 0) (j 0) r)").unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unsupported);
+        let e = read("(c element_2d ((0 1) (2)) (i 0) (j 0) r)").unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Malformed);
+        let e = read("(c element (0 1) i r)").unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Malformed);
+        let e = read("(c element (0 1) (i) r)").unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Malformed);
     }
 
     #[test]
