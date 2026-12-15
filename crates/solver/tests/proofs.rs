@@ -12,8 +12,8 @@ use std::sync::OnceLock;
 
 use proptest::prelude::*;
 use solver::{
-    AllDifferent, Automaton, Cell, Config, Cumulative, Linear, MinMax, Model, NotEqual, Objective,
-    Outcome, Regular, Table, VarId, VarOrder, enumerate, optimise, solve,
+    AllDifferent, Automaton, Cell, Config, Cumulative, Element, Entry, Linear, MinMax, Model,
+    NotEqual, Objective, Outcome, Regular, Table, VarId, VarOrder, enumerate, optimise, solve,
 };
 
 /// The VeriPB command, if there is one.
@@ -715,6 +715,148 @@ fn each_min_max_rule_is_justified() {
     }
 }
 
+// ---- element ----
+
+/// `entries[v[index] − offset] = v[result]` over assigned values `v`, with
+/// `Err(c)` a constant entry and `Ok(k)` variable `k`'s value.
+fn selects(
+    v: &[i64],
+    entries: &[Result<usize, i64>],
+    index: usize,
+    offset: i64,
+    result: usize,
+) -> bool {
+    let p = v[index] - offset;
+    (0..entries.len() as i64).contains(&p)
+        && match entries[p as usize] {
+            Ok(k) => v[k] == v[result],
+            Err(c) => c == v[result],
+        }
+}
+
+/// `rows[v[0] − oi][v[1] − oj] = v[2]`.
+fn selects_2d(v: &[i64], rows: &[Vec<i64>], (oi, oj): (i64, i64)) -> bool {
+    let (p, q) = (v[0] - oi, v[1] - oj);
+    let width = rows.first().map_or(0, Vec::len) as i64;
+    (0..rows.len() as i64).contains(&p)
+        && (0..width).contains(&q)
+        && rows[p as usize][q as usize] == v[2]
+}
+
+fn element_entries(vars: &[VarId], entries: &[Result<usize, i64>]) -> Vec<Entry> {
+    entries
+        .iter()
+        .map(|e| match *e {
+            Ok(k) => Entry::Var(vars[k]),
+            Err(c) => Entry::Val(c),
+        })
+        .collect()
+}
+
+#[test]
+fn element_like_gcs_cases() {
+    // GCS's element cases: (A B C) (I 0) R, and with an index that can't
+    // reach the first entries; then element_2d's.
+    let one: [(&str, &[(i64, i64)]); 3] = [
+        ("sat", &[(0, 2), (0, 1), (0, 1), (0, 1), (0, 1)]),
+        ("unsat", &[(0, 2), (0, 1), (2, 2), (2, 2), (2, 2)]),
+        ("unreachable", &[(1, 2), (0, 2), (0, 2), (0, 2), (0, 2)]),
+    ];
+    for (name, domains) in one {
+        // I, R, then the entries
+        let mut m = Model::new();
+        let vars = model_vars(&mut m, domains);
+        let entries: Vec<Result<usize, i64>> = (2..domains.len()).map(Ok).collect();
+        m.post(Element::new(
+            &element_entries(&vars, &entries),
+            vars[0],
+            vars[1],
+        ));
+        let expected = count(domains, &|v| selects(v, &entries, 0, 0, 1));
+        for order in [VarOrder::InputOrder, VarOrder::SmallestDomain] {
+            let name = format!("element_{name}_{order:?}");
+            assert_eq!(enumerate_checked(&name, &m, order), expected);
+        }
+    }
+    let small = vec![vec![1, 2], vec![3, 4]];
+    let big = vec![vec![1, 2, 3], vec![4, 5, 6], vec![7, 8, 9]];
+    let two = [
+        ("sat", &small, [(0, 1), (0, 1), (0, 9)]),
+        ("unsat", &small, [(0, 1), (0, 1), (5, 9)]),
+        ("unreachable", &big, [(1, 2), (0, 1), (0, 9)]),
+    ];
+    for (name, rows, domains) in two {
+        let mut m = Model::new();
+        let vars = model_vars(&mut m, &domains);
+        m.post(Element::matrix(rows, (vars[0], 0), (vars[1], 0), vars[2]));
+        let expected = count(&domains, &|v| selects_2d(v, rows, (0, 0)));
+        for order in [VarOrder::InputOrder, VarOrder::SmallestDomain] {
+            let name = format!("element_2d_{name}_{order:?}");
+            assert_eq!(enumerate_checked(&name, &m, order), expected);
+        }
+    }
+}
+
+#[test]
+fn each_element_rule_is_justified() {
+    // Rule 1, a variable entry: B can't meet R, so I ≠ 1, value by value.
+    let mut m = Model::new();
+    let [a, b, i, r] = [(0, 1), (5, 6), (0, 1), (0, 2)].map(|(lo, hi)| m.int_var(lo, hi));
+    m.post(Element::new(&[a.into(), b.into()], i, r));
+    assert_eq!(
+        enumerate_checked("element_rule_1", &m, VarOrder::InputOrder),
+        4
+    );
+
+    // Rules 1 and 2 in two dimensions: 9 is out of R's reach, so row 1
+    // goes, then every value of R no remaining entry has, case by case.
+    let mut m = Model::new();
+    let [i, j, r] = [(0, 2), (0, 1), (0, 5)].map(|(lo, hi)| m.int_var(lo, hi));
+    m.post(Element::matrix(
+        &[vec![1, 3], vec![9, 9], vec![2, 4]],
+        (i, 0),
+        (j, 0),
+        r,
+    ));
+    assert_eq!(
+        enumerate_checked("element_rule_2", &m, VarOrder::InputOrder),
+        4
+    );
+
+    // Rule 3: I = 1 ties B to R in {3, 5}: B's bounds by `pol`, then 4.
+    let mut m = Model::new();
+    let [a, b, i, r] = [(0, 9), (0, 9), (1, 1), (3, 5)].map(|(lo, hi)| m.int_var(lo, hi));
+    let four = m.constant(4);
+    m.post(NotEqual::new(r, four));
+    m.post(Element::new(&[a.into(), b.into()], i, r));
+    assert_eq!(
+        enumerate_checked("element_rule_3", &m, VarOrder::InputOrder),
+        20
+    );
+
+    for name in ["element_rule_1", "element_rule_2", "element_rule_3"] {
+        let pbp = std::fs::read_to_string(stem(name).with_extension("pbp")).unwrap();
+        assert!(
+            !pbp.lines().any(|l| l.starts_with("a ")),
+            "{name}: unchecked steps"
+        );
+        assert!(!deleted_labels(&pbp).is_empty(), "{name}: no helpers");
+    }
+    // Each `pol` line is deleted once used.
+    let pbp = std::fs::read_to_string(stem("element_rule_3").with_extension("pbp")).unwrap();
+    let deleted = deleted_labels(&pbp);
+    let pols: Vec<&str> = pbp
+        .lines()
+        .filter(|l| l.starts_with("@pl") && l.contains(" pol "))
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    assert!(!pols.is_empty(), "element_rule_3: no pol steps");
+    assert!(
+        pols.iter().all(|p| deleted.contains(p)),
+        "element_rule_3: a pol line kept"
+    );
+}
+
 // ---- optimisation ----
 
 /// Optimise with a proof, check it, and return the best objective value.
@@ -1131,5 +1273,41 @@ proptest! {
         };
         let best = optimise_checked("random_opt", &m, objective, order(input_order));
         prop_assert_eq!(best, expected);
+    }
+
+    #[test]
+    fn random_element_models(
+        (domains, entries) in domains(2..=5).prop_flat_map(|d| {
+            // Each entry is a constant, sometimes beyond every domain, or
+            // any variable, the index and result included.
+            let n = d.len();
+            let entry = prop_oneof![(0..n).prop_map(Ok), (-5i64..=4).prop_map(Err)];
+            (Just(d), prop::collection::vec(entry, 0..=4))
+        }),
+        offset in -2i64..=1,
+        input_order: bool,
+    ) {
+        // v0 is the index and v1 the result.
+        let mut m = Model::new();
+        let vars = model_vars(&mut m, &domains);
+        m.post(Element::new(&element_entries(&vars, &entries), vars[0], vars[1]).offset(offset));
+        let expected = count(&domains, &|v| selects(v, &entries, 0, offset, 1));
+        prop_assert_eq!(enumerate_checked("random_element", &m, order(input_order)), expected);
+    }
+
+    #[test]
+    fn random_element_2d_models(
+        domains in domains(3..=3),
+        rows in (0usize..=3, 0usize..=3).prop_flat_map(|(h, w)| {
+            prop::collection::vec(prop::collection::vec(-5i64..=4, w), h)
+        }),
+        offsets in (-2i64..=1, -2i64..=1),
+        input_order: bool,
+    ) {
+        let mut m = Model::new();
+        let vars = model_vars(&mut m, &domains);
+        m.post(Element::matrix(&rows, (vars[0], offsets.0), (vars[1], offsets.1), vars[2]));
+        let expected = count(&domains, &|v| selects_2d(v, &rows, offsets));
+        prop_assert_eq!(enumerate_checked("random_element_2d", &m, order(input_order)), expected);
     }
 }
